@@ -49,8 +49,6 @@ class MainViewController: UIViewController, UNUserNotificationCenterDelegate {
     private var setupNightscoutButton: UIButton!
     private var setupDexcomButton: UIButton!
 
-    let speechSynthesizer = AVSpeechSynthesizer()
-
     // Variables for BG Charts
     var firstGraphLoad: Bool = true
     var currentOverride = 1.0
@@ -77,6 +75,9 @@ class MainViewController: UIViewController, UNUserNotificationCenterDelegate {
     var targetScheduleData: [targetGraphStruct] = []
     var bolusData: [bolusGraphStruct] = []
     var smbData: [bolusGraphStruct] = []
+    /// Loop only; see `updateLoopInsulinActivity()`.
+    var loopInsulinActivity: [LoopInsulinActivity.Point] = []
+    var insulinForecast: InsulinForecast?
     var carbData: [carbGraphStruct] = []
 
     // Stats-specific data storage (can hold up to 30 days)
@@ -250,6 +251,14 @@ class MainViewController: UIViewController, UNUserNotificationCenterDelegate {
         }
         DeviceStatusHistory.shared.start()
 
+        Publishers.MergeMany(
+            Storage.shared.loopInsulinModel.$value.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            Storage.shared.device.$value.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] in self?.updateLoopInsulinActivity() }
+        .store(in: &cancellables)
+
         scheduleAllTasks()
         setupNightscoutSocket()
 
@@ -299,6 +308,18 @@ class MainViewController: UIViewController, UNUserNotificationCenterDelegate {
         }
         .store(in: &cancellables)
 
+        // Readings are colored at the display precision of the unit, so a unit change
+        // can move a reading across a line (181 mg/dL is high, 10.0 mmol/L is in range).
+        // dropFirst: @Published emits its current value on subscribe; only react to changes.
+        Storage.shared.units.$value
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateBGTextAppearance()
+                self?.updateBGGraph()
+            }
+            .store(in: &cancellables)
+
         Storage.shared.timeInRangeModeRaw.$value
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -346,6 +367,34 @@ class MainViewController: UIViewController, UNUserNotificationCenterDelegate {
                 self?.checkAndShowImportButtonIfNeeded()
             }
             .store(in: &cancellables)
+
+        // The treatments marker belongs to the site it was read from, and to a treatment download that is on.
+        Publishers.MergeMany(
+            Storage.shared.url.$value.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            Storage.shared.token.$value.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            Storage.shared.hubURL.$value.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            HubClient.shared.deviceKey.$value.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            Storage.shared.backgroundRefreshType.$value.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            Storage.shared.downloadTreatments.$value.removeDuplicates().dropFirst().filter { !$0 }.map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { Observable.shared.treatmentsKnownThroughID.value = nil }
+        .store(in: &cancellables)
+
+        // Trio's running temp basal and idle determination belong to the site and device they were read for.
+        Publishers.MergeMany(
+            Storage.shared.url.$value.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            Storage.shared.device.$value.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            Storage.shared.downloadTreatments.$value.removeDuplicates().dropFirst().filter { !$0 }.map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink {
+            Observable.shared.trioRunningTemp.value = nil
+            Observable.shared.trioIdleCycle.value = nil
+            Observable.shared.trioEnactedTime.value = nil
+            Observable.shared.trioTempRequest.value = nil
+        }
+        .store(in: &cancellables)
 
         // ShareClient captures the credentials at init, so it's rebuilt on any change.
         Publishers.MergeMany(
@@ -417,8 +466,6 @@ class MainViewController: UIViewController, UNUserNotificationCenterDelegate {
             .store(in: &cancellables)
 
         updateQuickActions()
-
-        speechSynthesizer.delegate = self
 
         // Check configuration and show appropriate UI
         if isDataSourceConfigured() {
@@ -749,7 +796,7 @@ class MainViewController: UIViewController, UNUserNotificationCenterDelegate {
             Storage.shared.migrationStep.value = 10
         }
 
-        // Step 11: Added in dev 8.0.8 (2026-11-19). Can be removed after 2027-11-19.
+        // Step 11: Added in dev 8.0.31 (2026-12-06). Can be removed after 2027-12-06.
         if Storage.shared.migrationStep.value < 11 {
             Storage.shared.migrateStep11()
             Storage.shared.migrationStep.value = 11
@@ -1378,24 +1425,6 @@ class MainViewController: UIViewController, UNUserNotificationCenterDelegate {
                 self.setupLoadingState()
                 self.showLoadingOverlay()
                 self.refresh()
-            }
-        }
-    }
-}
-
-extension MainViewController: AVSpeechSynthesizerDelegate {
-    func speechSynthesizer(_: AVSpeechSynthesizer, didFinish _: AVSpeechUtterance) {
-        let appState = UIApplication.shared.applicationState
-        let isSilentTuneMode = BackgroundRefreshType.inEffect == .silentTune
-
-        if isSilentTuneMode, appState == .background {
-            LogManager.shared.log(category: .general, message: "Silent tune active in background; not deactivating session.", isDebug: true)
-        } else {
-            do {
-                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-                LogManager.shared.log(category: .general, message: "Audio session deactivated after speech.", isDebug: true)
-            } catch {
-                LogManager.shared.log(category: .alarm, message: "Failed to deactivate audio session: \(error)")
             }
         }
     }
